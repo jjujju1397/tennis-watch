@@ -6,7 +6,7 @@
 - 매 실행마다 site/index.html(현황 페이지)을 만든다
 """
 import os, re, json, html, smtplib
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from email.message import EmailMessage
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
@@ -21,7 +21,9 @@ STATE = "seen.json"
 STATE_VER = 3
 SITE_DIR = "site"
 KST = ZoneInfo("Asia/Seoul")
-WINDOW_DAYS = 7   # 오늘부터 며칠 뒤까지가 실제 예약 가능 범위인지 (바꾸고 싶으면 이 숫자만 수정)
+WINDOW_DAYS = 14        # 오늘(D-day)부터 며칠 뒤까지 볼지
+SURE_DAYS = 7           # 이 일수 너머 날짜는 '아직 안 열린 날'과 구분하는 검사를 한다
+MIN_START_HOUR = 14     # 이 시각 이후에 시작하는 시간대만 본다 (14 = 14시 이후)
 WD = "월화수목금토일"
 
 
@@ -73,6 +75,30 @@ def is_upcoming(date, slot):
 def court_sort(c):
     m = re.match(r"(\D*?)(\d+)", c)
     return (m.group(1), int(m.group(2))) if m else (c, 0)
+
+
+def wanted_slot(slot):
+    m = re.match(r"\s*(\d{1,2})", slot)
+    return int(m.group(1)) >= MIN_START_HOUR if m else True
+
+
+def drop_unopened(avail, observed, stats, today, diag, cname_tag=""):
+    """아직 열리지 않은 날은 시간표에 '전부 빈 시간'으로 보인다.
+    SURE_DAYS보다 먼 날짜인데 모든 코트에 찬 시간이 하나도 없으면 안 열린 날로 보고 뺀다."""
+    for date in sorted(stats):
+        try:
+            ahead = (datetime.strptime(date, "%Y-%m-%d").date() - today).days
+        except ValueError:
+            continue
+        if ahead <= SURE_DAYS:
+            continue
+        f, fu = stats[date]
+        if fu == 0:
+            diag.append(f"D+{ahead} {date}: 빈 {f}개 / 찬 0개 -> 아직 열리지 않은 날로 보고 제외")
+            avail -= {k for k in avail if k.split("|")[1] == date}
+            observed -= {k for k in observed if k.split("|")[1] == date}
+        else:
+            diag.append(f"D+{ahead} {date}: 빈 {f}개 / 찬 {fu}개 -> 열린 날로 판단")
 
 
 def sort_keys(keys):
@@ -213,26 +239,33 @@ def cal_month(page):
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
-def go_next_month(cp):
+def go_month(cp, delta):
+    """달력 한 달 이동(+1 다음, -1 이전). 머리글이 바뀔 때까지 기다린다."""
     before = cal_month(cp)
     try:
-        cp.get_by_text(">", exact=True).first.click(timeout=3000)
-        cp.wait_for_timeout(800)
-        settle(cp, 1200)
+        cp.get_by_text(">" if delta > 0 else "<", exact=True).first.click(timeout=3000)
     except Exception:
         return False
-    return cal_month(cp) != before
+    for _ in range(20):
+        cp.wait_for_timeout(250)
+        try:
+            if cal_month(cp) != before:
+                cp.wait_for_timeout(300)
+                return True
+        except Exception:
+            pass
+    return False
 
 
-def goto_current_month(cp):
-    """코트 화면은 과거 달에서 시작할 수 있어서 이번 달까지 넘긴다."""
-    now = datetime.now(KST)
-    for _ in range(6):
+def goto_month(cp, target):
+    """달력을 target(년, 월)로 맞춘다. 맞췄으면 True."""
+    for _ in range(8):
         ym = cal_month(cp)
-        if ym is None or ym >= (now.year, now.month):
-            return
-        if not go_next_month(cp):
-            return
+        if ym == target:
+            return True
+        if ym is None or not go_month(cp, 1 if ym < target else -1):
+            return False
+    return cal_month(cp) == target
 
 
 def read_slots(page):
@@ -249,45 +282,55 @@ def read_slots(page):
     return date, free, full
 
 
-def scan_month(cp, cname, label, avail, observed, diag):
+def scan_month(cp, cname, label, avail, observed, diag, stats):
+    """지금 보이는 달에서 예약 가능 범위 안의 날짜를 눌러 시간표를 모은다. 읽은 날짜 수를 돌려준다."""
     now = datetime.now(KST)
     ym = cal_month(cp)
     n = day_links(cp).count()
     seen = miss = 0
-    try:
-        last_date = read_slots(cp)[0]
-    except Exception:
-        last_date = ""
     for i in range(n):
         loc = day_links(cp).nth(i)
         try:
             num = int(re.sub(r"\D", "", loc.inner_text()))
             if ym == (now.year, now.month) and num < now.day:
-                continue
+                continue                      # 지난 날짜는 건너뜀
+            expected = f"{ym[0]:04d}-{ym[1]:02d}-{num:02d}" if ym else None
             loc.click(timeout=3000)
-            cp.wait_for_timeout(450)
-            settle(cp, 1200)
+            date, free, full = "", [], []
+            for _ in range(14):               # 누른 날짜의 시간표가 뜰 때까지 최대 약 3.5초
+                cp.wait_for_timeout(250)
+                date, free, full = read_slots(cp)
+                if expected is None or date == expected:
+                    break
+            if expected and date != expected:
+                miss += 1
+                if seen and miss >= 4:
+                    break
+                continue
+            cp.wait_for_timeout(200)          # 시간 목록이 다 채워지길 잠깐 더 기다림
             date, free, full = read_slots(cp)
         except Exception:
             continue
-        if (not free and not full) or date == last_date:   # 열리지 않은 날(화면이 안 바뀜)
+        if not free and not full:
             miss += 1
             if seen and miss >= 4:
                 break
             continue
-        last_date = date
         if not in_window(date):
             diag.append(f"[{cname}] {date}부터는 예약 가능 범위(오늘+{WINDOW_DAYS}일) 밖이라 건너뜀 "
                         f"(그 날 시간표: 빈 {len(free)}개 / 찬 {len(full)}개)")
             break
         miss = 0
         seen += 1
+        st = stats.setdefault(date, [0, 0])
+        st[0] += len(free)
+        st[1] += len(full)
         for t in free:
-            if is_upcoming(date, t):
+            if is_upcoming(date, t) and wanted_slot(t):
                 avail.add(f"{label}|{date}|{t}")
                 observed.add(f"{label}|{date}|{t}")
         for t in full:
-            if is_upcoming(date, t):
+            if is_upcoming(date, t) and wanted_slot(t):
                 observed.add(f"{label}|{date}|{t}")
     return seen
 
@@ -297,24 +340,27 @@ def scan_eulsukdo(page, diag):
         return set(), set(), 0
     courts = find_courts(page, diag)
     avail, observed, total = set(), set(), 0
+    stats = {}
     for cname in courts:
         cp, popped = page, False
         try:
             cp, popped = open_court(page, cname)
-            goto_current_month(cp)
-            for step in range(2):             # 이번 달 + 다음 달
-                ym = cal_month(cp)
-                seen = scan_month(cp, cname, f"을숙도 {cname}", avail, observed, diag)
+            today = datetime.now(KST).date()
+            end = today + timedelta(days=WINDOW_DAYS)
+            months = sorted({(today.year, today.month), (end.year, end.month)})
+            for target in months:             # 예약 가능 범위가 걸치는 달만 확인
+                if not goto_month(cp, target):
+                    diag.append(f"[{cname}] {target} 달력으로 이동하지 못함 (현재 {cal_month(cp)})")
+                    continue
+                seen = scan_month(cp, cname, f"을숙도 {cname}", avail, observed, diag, stats)
                 total += seen
-                diag.append(f"[{cname}] {ym} : 시간표가 나온 날짜 {seen}개")
-                if step == 0 and not go_next_month(cp):
-                    diag.append(f"[{cname}] 다음 달로 넘어가지 못함")
-                    break
+                diag.append(f"[{cname}] {target} : 시간표가 나온 날짜 {seen}개")
         except Exception as e:
             diag.append(f"[{cname}] 실패: {str(e)[:200]}")
         finally:
             if popped:
                 cp.close()
+    drop_unopened(avail, observed, stats, datetime.now(KST).date(), diag)
     return avail, observed, total
 
 
@@ -396,7 +442,7 @@ def scan_sajik(page, diag):
         done.add(date)
         total += 1
         for n_, slot, txt in cells:
-            if not is_upcoming(date, slot):
+            if not is_upcoming(date, slot) or not wanted_slot(slot):
                 continue
             key = f"사직 {n_}번 코트|{date}|{slot}"
             t = re.sub(r"\s+", "", txt)
@@ -472,7 +518,7 @@ a.btn{{display:inline-block;background:var(--acc);color:#fff;text-decoration:non
 @media (prefers-color-scheme:dark){{a.btn{{color:#07140d}}}}
 </style></head><body><main>
 <h1>테니스장 빈 자리 (을숙도 · 사직)</h1>
-<p class="sub">오늘 이후 · 열려 있는 날짜 · 마지막 확인 {e(updated or '아직 없음')} (한국시간) · 2분마다 자동 새로고침</p>
+<p class="sub">오늘부터 {WINDOW_DAYS}일 이내 · {MIN_START_HOUR}시 이후 · 마지막 확인 {e(updated or '아직 없음')} (한국시간) · 2분마다 자동 새로고침</p>
 {warn_html}
 {body_cards}
 <h2>최근 취소 / 새로 열린 자리</h2>
@@ -570,7 +616,7 @@ def main():
         daily = now.strftime("%Y-%m-%d")
 
     if manual:
-        body = ("현재 빈 자리(오늘 이후):\n" + (fmt(avail) or "없음")
+        body = (f"현재 빈 자리(오늘부터 {WINDOW_DAYS}일 이내, {MIN_START_HOUR}시 이후):\n" + (fmt(avail) or "없음")
                 + "\n\n--- 진단 ---\n" + "\n\n".join(diag))
         send_mail("[빈코트 감시] 현재 빈 자리 + 진단", body)
         print("진단 메일 발송")
