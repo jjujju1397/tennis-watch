@@ -136,7 +136,7 @@ def fmt(keys):
 
 
 # ---------- 사이트 읽기 ----------
-def settle(page, ms=8000):
+def settle(page, ms=4000):
     """로딩이 끝날 때까지 최대 ms만 기다리고, 안 끝나도 그냥 진행한다."""
     try:
         page.wait_for_load_state("networkidle", timeout=ms)
@@ -218,7 +218,7 @@ def go_next_month(cp):
     try:
         cp.get_by_text(">", exact=True).first.click(timeout=3000)
         cp.wait_for_timeout(800)
-        settle(cp, 3000)
+        settle(cp, 1200)
     except Exception:
         return False
     return cal_month(cp) != before
@@ -265,8 +265,8 @@ def scan_month(cp, cname, label, avail, observed, diag):
             if ym == (now.year, now.month) and num < now.day:
                 continue
             loc.click(timeout=3000)
-            cp.wait_for_timeout(600)
-            settle(cp, 3000)
+            cp.wait_for_timeout(450)
+            settle(cp, 1200)
             date, free, full = read_slots(cp)
         except Exception:
             continue
@@ -485,17 +485,23 @@ a.btn{{display:inline-block;background:var(--acc);color:#fff;text-decoration:non
 
 
 # ---------- 실행 ----------
-FACILITIES = {"을숙도": scan_eulsukdo, "사직": scan_sajik}
+FACILITIES = {"을숙도": scan_eulsukdo}
+if os.environ.get("ENABLE_SAJIK") == "1":     # GitHub에서는 사직 접속이 막혀서 기본은 꺼 둠
+    FACILITIES["사직"] = scan_sajik
 
 
 def main():
     manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-    st = load_state()
-    prev = set(st["avail"]) if st else None
-    prev_all = set(st["all"]) if st else set()
-    prev_facs = set(st.get("facs", [])) if st else set()
-    events = list(st["events"]) if st else []
-    updated = st["updated"] if st else ""
+    st = load_state() or {}
+    has_state = bool(st)
+    prev = set(st.get("avail", [])) if has_state else None
+    prev_all = set(st.get("all", []))
+    prev_facs = set(st.get("facs", []))
+    events = list(st.get("events", []))
+    updated = st.get("updated", "")
+    fails = int(st.get("fails", 0))
+    notified_fail = bool(st.get("notified_fail", False))
+    daily = st.get("daily", "")
     diag, avail, observed, ok_facs, failed = [], set(), set(), set(), []
     try:
         with sync_playwright() as p:
@@ -524,7 +530,8 @@ def main():
         print("오류 발생:", type(e).__name__)
 
     ok = bool(ok_facs)
-    now_s = datetime.now(KST).strftime("%m/%d %H:%M")
+    now = datetime.now(KST)
+    now_s = now.strftime("%m/%d %H:%M")
     new_tags = {}
     if ok and prev is not None:
         for k in avail - prev:
@@ -541,25 +548,51 @@ def main():
     elif ok:
         print("첫 실행: 현재 상태를 기준으로 저장")
 
+    # ----- 감시 상태 알림 -----
+    if ok:
+        fails, notified_fail = 0, False
+    else:
+        fails += 1
+        print(f"읽기 실패 {fails}회 연속")
+        if fails >= 3 and not notified_fail:
+            send_mail("[감시 이상] 사이트를 읽지 못하고 있어요",
+                      f"최근 {fails}번 연속으로 예약 사이트 시간표를 읽지 못했어요.\n"
+                      f"마지막으로 정상 확인한 시각: {updated or '기록 없음'}\n\n"
+                      "비밀번호 변경, 사이트 점검, 사이트 구조 변경 등이 원인일 수 있어요.\n\n"
+                      "--- 진단 ---\n" + "\n\n".join(diag))
+            notified_fail = True
+    if ok and daily != now.strftime("%Y-%m-%d") and now.hour >= 9 \
+            and os.environ.get("DAILY_REPORT", "1") == "1":
+        send_mail("[감시 정상] 오늘도 작동 중이에요",
+                  f"마지막 확인: {now_s} (한국시간)\n현재 비어 있는 자리: {len(avail)}개\n\n"
+                  + (fmt(avail) or "지금은 빈 자리가 없어요.")
+                  + "\n\n(하루 한 번 오는 안내예요. 끄려면 watch.yml에 DAILY_REPORT: \"0\"을 추가하세요.)")
+        daily = now.strftime("%Y-%m-%d")
+
     if manual:
         body = ("현재 빈 자리(오늘 이후):\n" + (fmt(avail) or "없음")
                 + "\n\n--- 진단 ---\n" + "\n\n".join(diag))
         send_mail("[빈코트 감시] 현재 빈 자리 + 진단", body)
         print("진단 메일 발송")
 
+    # ----- 상태 저장 / 페이지 -----
     if ok:
         for k in reversed(sort_keys(new_tags)):
             events.insert(0, {"t": now_s, "k": k, "tag": new_tags[k]})
         events = events[:60]
         updated = now_s
-        json.dump({"ver": STATE_VER, "avail": sorted(avail), "all": sorted(observed),
-                   "facs": sorted(prev_facs | ok_facs), "events": events, "updated": updated},
-                  open(STATE, "w"), ensure_ascii=False)
+        facs = sorted(prev_facs | ok_facs)
+        save_avail, save_all = avail, observed
         warn = ("일부 시설(" + ", ".join(failed) + ")은 이번 확인에 실패해 이전 정보를 보여주고 있어요.") if failed else ""
-        build_page(avail, events, updated, warn)
     else:
-        build_page(prev or set(), events, updated,
-                   warn="이번 확인에 실패해서 마지막으로 성공한 시점의 정보를 보여주고 있어요.")
+        facs = sorted(prev_facs)
+        save_avail, save_all = (prev or set()), prev_all
+        warn = "이번 확인에 실패해서 마지막으로 성공한 시점의 정보를 보여주고 있어요."
+    json.dump({"ver": STATE_VER, "avail": sorted(save_avail), "all": sorted(save_all),
+               "facs": facs, "events": events, "updated": updated,
+               "fails": fails, "notified_fail": notified_fail, "daily": daily},
+              open(STATE, "w"), ensure_ascii=False)
+    build_page(save_avail, events, updated, warn)
 
 
 if __name__ == "__main__":
