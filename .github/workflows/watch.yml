@@ -2,6 +2,7 @@ name: eulsukdo-watch
 on:
   schedule:
     - cron: "*/10 * * * *"
+    - cron: "3 0 * * *"      # 매일 한국시간 09:03 (아침 현황 메일용)
   workflow_dispatch:
   repository_dispatch:
     types: [tick]
