@@ -34,7 +34,7 @@ jobs:
           SITE_PW: ${{ secrets.SITE_PW }}
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PW: ${{ secrets.GMAIL_APP_PW }}
-          MAIL_TO: juyeon881025@gmail.com
+          MAIL_TO: juyeon881025@gmail.com,hunilovb@gmail.com
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
