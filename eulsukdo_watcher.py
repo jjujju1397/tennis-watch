@@ -609,10 +609,15 @@ def main():
             notified_fail = True
     if ok and daily != now.strftime("%Y-%m-%d") and now.hour >= 9 \
             and os.environ.get("DAILY_REPORT", "1") == "1":
-        send_mail("[감시 정상] 오늘도 작동 중이에요",
-                  f"마지막 확인: {now_s} (한국시간)\n현재 비어 있는 자리: {len(avail)}개\n\n"
-                  + (fmt(avail) or "지금은 빈 자리가 없어요.")
-                  + "\n\n(하루 한 번 오는 안내예요. 끄려면 watch.yml에 DAILY_REPORT: \"0\"을 추가하세요.)")
+        # 매일 아침 9시 이후 처음 성공한 확인에서 '지금 비어 있는 코트'를 한 번 알려준다
+        body = (f"{now.strftime('%m/%d')}({WD[now.weekday()]}) {now.strftime('%H:%M')} 기준 비어 있는 코트예요.\n"
+                f"(오늘부터 {WINDOW_DAYS}일 이내, {MIN_START_HOUR}시 이후)\n\n")
+        for fac in FACILITIES:
+            cur = {k.replace(f"{fac} ", "", 1) for k in avail if k.startswith(fac + " ")}
+            body += f"■■ {fac} (총 {len(cur)}개)\n" + (fmt(cur) or "지금은 빈 자리가 없어요.") + "\n\n"
+        body += "예약하기:\n" + "\n".join(f"{f}: {URLS[f]}" for f in FACILITIES)
+        body += "\n\n(하루 한 번 오는 아침 안내예요. 끄려면 watch.yml에 DAILY_REPORT: \"0\"을 추가하세요.)"
+        send_mail(f"[빈코트] {now.strftime('%m/%d')}({WD[now.weekday()]}) 아침 현황 - 비어 있는 코트", body)
         daily = now.strftime("%Y-%m-%d")
 
     if manual:
