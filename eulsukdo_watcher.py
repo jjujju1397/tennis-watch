@@ -5,7 +5,7 @@
 - 수동 실행(Run workflow): 현재 빈 자리 전체 + 진단 정보를 메일로 보냄
 - 매 실행마다 site/index.html(현황 페이지)을 만든다
 """
-import os, re, json, html, smtplib
+import os, re, json, html, time, smtplib
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from email.message import EmailMessage
@@ -20,6 +20,7 @@ FULL_WORDS = ["예약완료", "마감", "불가"]   # 이 단어가 붙은 시�
 STATE = "seen.json"
 STATE_VER = 3
 SITE_DIR = "site"
+VERSION = "2026-12-10 v8 (연속실행+아침현황+14일+14시)"
 KST = ZoneInfo("Asia/Seoul")
 WINDOW_DAYS = 14        # 오늘(D-day)부터 며칠 뒤까지 볼지
 SURE_DAYS = 7           # 이 일수 너머 날짜는 '아직 안 열린 날'과 구분하는 검사를 한다
@@ -594,6 +595,8 @@ def main():
     elif ok:
         print("첫 실행: 현재 상태를 기준으로 저장")
 
+    print(f"[버전 {VERSION}] 한국시간 {now_s} / 읽기 {'성공' if ok else '실패'} "
+          f"/ 성공한 시설 {sorted(ok_facs)} / 현재 빈 자리 {len(avail)}개 / 새 자리 {len(new_tags)}개")
     # ----- 감시 상태 알림 -----
     if ok:
         fails, notified_fail = 0, False
@@ -619,6 +622,11 @@ def main():
         body += "\n\n(하루 한 번 오는 아침 안내예요. 끄려면 watch.yml에 DAILY_REPORT: \"0\"을 추가하세요.)"
         send_mail(f"[빈코트] {now.strftime('%m/%d')}({WD[now.weekday()]}) 아침 현황 - 비어 있는 코트", body)
         daily = now.strftime("%Y-%m-%d")
+        print("아침 현황 메일 발송함")
+    else:
+        why = ("읽기 실패" if not ok else "오늘 이미 보냄" if daily == now.strftime("%Y-%m-%d")
+               else "아직 9시 전" if now.hour < 9 else "DAILY_REPORT 꺼짐")
+        print(f"아침 현황 메일 안 보냄: {why}")
 
     if manual:
         body = (f"현재 빈 자리(오늘부터 {WINDOW_DAYS}일 이내, {MIN_START_HOUR}시 이후):\n" + (fmt(avail) or "없음")
@@ -646,5 +654,25 @@ def main():
     build_page(save_avail, events, updated, warn)
 
 
+def run_loop():
+    """RUN_MINUTES분 동안 INTERVAL_SEC초마다 반복 확인한다. RUN_MINUTES=0이면 한 번만."""
+    run_min = float(os.environ.get("RUN_MINUTES", "0"))
+    interval = float(os.environ.get("INTERVAL_SEC", "300"))
+    end = time.time() + run_min * 60
+    n = 0
+    while True:
+        t0 = time.time()
+        n += 1
+        print(f"=== {n}번째 확인 시작 ===", flush=True)
+        try:
+            main()
+        except Exception as e:                       # 한 번 실패해도 계속 돈다
+            print("이번 확인 중 오류:", type(e).__name__, str(e)[:200], flush=True)
+        if time.time() + interval > end:
+            break
+        time.sleep(max(30.0, interval - (time.time() - t0)))
+    print(f"반복 종료 (총 {n}번 확인)")
+
+
 if __name__ == "__main__":
-    main()
+    run_loop()
