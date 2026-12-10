@@ -1,22 +1,20 @@
 name: eulsukdo-watch
 on:
   schedule:
-    - cron: "*/10 * * * *"
-    - cron: "3 0 * * *"      # 매일 한국시간 09:03 (아침 현황 메일용)
+    - cron: "17 * * * *"      # 매시 17분: 긴 실행이 끝날 때 바로 이어받을 다음 실행을 줄 세워 둠
   workflow_dispatch:
-  repository_dispatch:
-    types: [tick]
 permissions:
   contents: read
   pages: write
   id-token: write
 concurrency:
-  group: eulsukdo
+  # 자동 실행은 한 번에 하나만(대기는 1개). 수동 실행은 따로 돌아서 바로 시작됨
+  group: ${{ github.event_name == 'workflow_dispatch' && 'eulsukdo-manual' || 'eulsukdo' }}
   cancel-in-progress: false
 jobs:
   watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -24,23 +22,35 @@ jobs:
           python-version: "3.12"
       - run: pip install playwright && playwright install --with-deps chromium
       - name: 이전 상태 복원
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: seen.json
           key: seen-${{ github.run_id }}
           restore-keys: seen-
-      - run: python eulsukdo_watcher.py
+      - name: 감시 실행
+        run: python eulsukdo_watcher.py
         env:
           SITE_ID: ${{ secrets.SITE_ID }}
           SITE_PW: ${{ secrets.SITE_PW }}
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PW: ${{ secrets.GMAIL_APP_PW }}
           MAIL_TO: juyeon881025@gmail.com,hunilovb@gmail.com
+          # 자동 실행: 약 5시간 30분 동안 5분마다 반복 / 수동 실행: 한 번만 확인하고 진단 메일
+          RUN_MINUTES: ${{ github.event_name == 'workflow_dispatch' && '0' || '330' }}
+          INTERVAL_SEC: "300"
+      - name: 상태 저장
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: seen.json
+          key: seen-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-pages-artifact@v3
+        if: always() && hashFiles('site/index.html') != ''
         with:
           path: site
   deploy:
     needs: watch
+    if: ${{ !cancelled() && needs.watch.result != 'skipped' }}
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -48,3 +58,4 @@ jobs:
     steps:
       - id: d
         uses: actions/deploy-pages@v4
+        continue-on-error: true
