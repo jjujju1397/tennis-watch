@@ -20,7 +20,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install playwright && playwright install --with-deps chromium
+      - run: pip install playwright holidays && playwright install --with-deps chromium
       - name: 이전 상태 복원
         uses: actions/cache/restore@v4
         with:
