@@ -18,13 +18,22 @@ SAJIK_URL = "https://www.sajiktennis.kr/sub/court_booking.php?pn=0501"
 URLS = {"을숙도": COURT_URL, "사직": SAJIK_URL}
 FULL_WORDS = ["예약완료", "마감", "불가"]   # 이 단어가 붙은 시간은 '찬 자리'
 STATE = "seen.json"
-STATE_VER = 3
+STATE_VER = 5
 SITE_DIR = "site"
-VERSION = "2026-12-10 v8 (연속실행+아침현황+14일+14시)"
+VERSION = "2026-12-10 v10 (연속실행+14일+평일14시/주말·공휴일전체)"
 KST = ZoneInfo("Asia/Seoul")
 WINDOW_DAYS = 14        # 오늘(D-day)부터 며칠 뒤까지 볼지
 SURE_DAYS = 7           # 이 일수 너머 날짜는 '아직 안 열린 날'과 구분하는 검사를 한다
-MIN_START_HOUR = 14     # 이 시각 이후에 시작하는 시간대만 본다 (14 = 14시 이후)
+MIN_START_HOUR = 14     # 평일에는 이 시각 이후에 시작하는 시간대만 본다 (14 = 14시 이후)
+OFFDAY_ALL = True       # True면 토·일요일과 공휴일(대체공휴일 포함)은 모든 시간대를 본다
+# 공휴일 정보를 못 불러올 때를 대비한 예비 목록 (2026-12 ~ 2027)
+FALLBACK_HOLIDAYS = {
+    "2026-12-25", "2027-01-01", "2027-02-06", "2027-02-07", "2027-02-08", "2027-02-09",
+    "2027-03-01", "2027-05-01", "2027-05-03", "2027-05-05", "2027-05-13", "2027-06-06",
+    "2027-07-17", "2027-07-19", "2027-08-15", "2027-08-16", "2027-09-14", "2027-09-15",
+    "2027-09-16", "2027-10-03", "2027-10-04", "2027-10-09", "2027-10-11", "2027-12-25",
+    "2027-12-27",
+}
 WD = "월화수목금토일"
 
 
@@ -78,9 +87,38 @@ def court_sort(c):
     return (m.group(1), int(m.group(2))) if m else (c, 0)
 
 
-def wanted_slot(slot):
+_HOL = {}
+
+
+def is_holiday(d):
+    """공휴일(대체공휴일 포함) 여부. holidays 패키지를 쓰고, 안 되면 예비 목록을 쓴다."""
+    try:
+        if d.year not in _HOL:
+            import holidays
+            _HOL[d.year] = holidays.country_holidays("KR", years=[d.year])
+        return d in _HOL[d.year]
+    except Exception:
+        return d.isoformat() in FALLBACK_HOLIDAYS
+
+
+def is_offday(date):
+    try:
+        d = datetime.strptime(date, "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    return d.weekday() >= 5 or is_holiday(d)
+
+
+def wanted_slot(slot, date=""):
+    """평일은 MIN_START_HOUR시 이후만, 토·일·공휴일은(OFFDAY_ALL이면) 전체 시간대"""
+    if OFFDAY_ALL and date and is_offday(date):
+        return True
     m = re.match(r"\s*(\d{1,2})", slot)
     return int(m.group(1)) >= MIN_START_HOUR if m else True
+
+
+def hours_label():
+    return f"평일 {MIN_START_HOUR}시 이후" + (", 주말·공휴일 전체" if OFFDAY_ALL else "")
 
 
 def drop_unopened(avail, observed, stats, today, diag, cname_tag=""):
@@ -327,11 +365,11 @@ def scan_month(cp, cname, label, avail, observed, diag, stats):
         st[0] += len(free)
         st[1] += len(full)
         for t in free:
-            if is_upcoming(date, t) and wanted_slot(t):
+            if is_upcoming(date, t) and wanted_slot(t, date):
                 avail.add(f"{label}|{date}|{t}")
                 observed.add(f"{label}|{date}|{t}")
         for t in full:
-            if is_upcoming(date, t) and wanted_slot(t):
+            if is_upcoming(date, t) and wanted_slot(t, date):
                 observed.add(f"{label}|{date}|{t}")
     return seen
 
@@ -443,7 +481,7 @@ def scan_sajik(page, diag):
         done.add(date)
         total += 1
         for n_, slot, txt in cells:
-            if not is_upcoming(date, slot) or not wanted_slot(slot):
+            if not is_upcoming(date, slot) or not wanted_slot(slot, date):
                 continue
             key = f"사직 {n_}번 코트|{date}|{slot}"
             t = re.sub(r"\s+", "", txt)
@@ -519,7 +557,7 @@ a.btn{{display:inline-block;background:var(--acc);color:#fff;text-decoration:non
 @media (prefers-color-scheme:dark){{a.btn{{color:#07140d}}}}
 </style></head><body><main>
 <h1>테니스장 빈 자리 (을숙도 · 사직)</h1>
-<p class="sub">오늘부터 {WINDOW_DAYS}일 이내 · {MIN_START_HOUR}시 이후 · 마지막 확인 {e(updated or '아직 없음')} (한국시간) · 2분마다 자동 새로고침</p>
+<p class="sub">오늘부터 {WINDOW_DAYS}일 이내 · {hours_label()} · 마지막 확인 {e(updated or '아직 없음')} (한국시간) · 2분마다 자동 새로고침</p>
 {warn_html}
 {body_cards}
 <h2>최근 취소 / 새로 열린 자리</h2>
@@ -614,7 +652,7 @@ def main():
             and os.environ.get("DAILY_REPORT", "1") == "1":
         # 매일 아침 9시 이후 처음 성공한 확인에서 '지금 비어 있는 코트'를 한 번 알려준다
         body = (f"{now.strftime('%m/%d')}({WD[now.weekday()]}) {now.strftime('%H:%M')} 기준 비어 있는 코트예요.\n"
-                f"(오늘부터 {WINDOW_DAYS}일 이내, {MIN_START_HOUR}시 이후)\n\n")
+                f"(오늘부터 {WINDOW_DAYS}일 이내, {hours_label()})\n\n")
         for fac in FACILITIES:
             cur = {k.replace(f"{fac} ", "", 1) for k in avail if k.startswith(fac + " ")}
             body += f"■■ {fac} (총 {len(cur)}개)\n" + (fmt(cur) or "지금은 빈 자리가 없어요.") + "\n\n"
@@ -629,7 +667,7 @@ def main():
         print(f"아침 현황 메일 안 보냄: {why}")
 
     if manual:
-        body = (f"현재 빈 자리(오늘부터 {WINDOW_DAYS}일 이내, {MIN_START_HOUR}시 이후):\n" + (fmt(avail) or "없음")
+        body = (f"현재 빈 자리(오늘부터 {WINDOW_DAYS}일 이내, {hours_label()}):\n" + (fmt(avail) or "없음")
                 + "\n\n--- 진단 ---\n" + "\n\n".join(diag))
         send_mail("[빈코트 감시] 현재 빈 자리 + 진단", body)
         print("진단 메일 발송")
